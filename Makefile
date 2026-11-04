@@ -66,17 +66,7 @@ KEYBOARD_TOOL = tools/keyboard_latency_xi2
 DRIVER_DIR ?= $(shell $(PKG_CONFIG) --variable=moduledir xorg-server)/input
 
 .DEFAULT_GOAL := all
-.PHONY: all tools latency-tool install uninstall clean FORCE
-
-export AINPUT_BUILD_CC = $(CC)
-export AINPUT_BUILD_FLAGS = $(CPPFLAGS) $(OPTFLAGS) $(CFLAGS) $(DRIVER_CFLAGS) $(TOOL_CFLAGS) $(LDFLAGS) $(XI_LIBS) $(URING_LIBS)
-export AINPUT_BUILD_OPTIONS = $(IO_URING) $(XSERVER_DIRECT) $(NATIVE) $(AGGRESSIVE) $(READ_BUDGET_DEBUG)
-export AINPUT_BUILD_ABI = $(shell $(PKG_CONFIG) --modversion xorg-server) $(shell $(PKG_CONFIG) --variable=abi_xinput xorg-server)
-
-.build-config: FORCE scripts/build_config.py Makefile
-	@python3 scripts/build_config.py $@
-
-$(DRIVER) $(LATENCY_TOOL) $(KEYBOARD_TOOL): .build-config
+.PHONY: all tools latency-tool install uninstall clean
 
 all: $(DRIVER)
 
@@ -84,13 +74,13 @@ tools: $(LATENCY_TOOL) $(KEYBOARD_TOOL)
 
 latency-tool: $(LATENCY_TOOL)
 
-$(DRIVER): $(SRCS)
+$(DRIVER): $(SRCS) Makefile
 	$(CC) $(CPPFLAGS) $(OPTFLAGS) $(CFLAGS) $(DRIVER_CFLAGS) $(LDFLAGS) -shared -nostartfiles $(SRCS) -o $(DRIVER) $(URING_LIBS)
 
-$(LATENCY_TOOL): tools/mouse_latency_xi2.c tools/latency_common.h tools/latency_match.h
+$(LATENCY_TOOL): tools/mouse_latency_xi2.c tools/latency_common.h tools/latency_match.h Makefile
 	$(CC) $(CPPFLAGS) $(OPTFLAGS) $(CFLAGS) $(TOOL_CFLAGS) $(LDFLAGS) tools/mouse_latency_xi2.c -o $(LATENCY_TOOL) $(XI_LIBS)
 
-$(KEYBOARD_TOOL): tools/keyboard_latency_xi2.c tools/latency_common.h tools/latency_match.h
+$(KEYBOARD_TOOL): tools/keyboard_latency_xi2.c tools/latency_common.h tools/latency_match.h Makefile
 	$(CC) $(CPPFLAGS) $(OPTFLAGS) $(CFLAGS) $(TOOL_CFLAGS) $(LDFLAGS) tools/keyboard_latency_xi2.c -o $@ $(XI_LIBS)
 
 install: $(DRIVER)
@@ -109,4 +99,4 @@ clean:
 	$(RM) $(DRIVER)
 	$(RM) ainput_drv.so-ainput_drv.su
 	$(RM) $(LATENCY_TOOL)
-	$(RM) $(KEYBOARD_TOOL) .build-config
+	$(RM) $(KEYBOARD_TOOL)

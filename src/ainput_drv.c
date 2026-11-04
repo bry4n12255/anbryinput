@@ -95,6 +95,10 @@ extern void QueueAInputButtonAtTime(DeviceIntPtr pDev, int button, int is_down,
 #define AINPUT_DEFAULT_SENSITIVITY 1.0f
 #define AINPUT_DEFAULT_DPI 1000.0f
 #define AINPUT_DEFAULT_LAYOUT "us"
+#define AINPUT_RESYNC_BATCH_BUDGET 8
+/* Results from ainput_discard_backlog(). */
+#define AINPUT_RESYNC_DRAINED 1
+#define AINPUT_RESYNC_MORE 2
 #define AINPUT_BUTTON_COUNT 32
 #define AINPUT_FIRST_AUX_BUTTON 8
 #define AINPUT_LAST_AUX_BUTTON \
@@ -494,8 +498,9 @@ static void ainput_flush_pending_pointer(InputInfoPtr pInfo, CARD32 report_ms)
             int was_down = ainput_mouse_button_is_down(priv->key_state,
                                                         button);
             ainput_track_key(priv, pending.code, pending.is_down);
-            if (was_down != ainput_mouse_button_is_down(priv->key_state,
-                                                         button))
+            int is_down = ainput_mouse_button_is_down(priv->key_state,
+                                                      button);
+            if (was_down != is_down)
                 ainput_post_button(pInfo, button, !was_down, report_ms);
         }
         else if (pending.type == AINPUT_PENDING_SCROLL_V)
@@ -1213,65 +1218,6 @@ static inline ssize_t ainput_read_event_batch_uring(
             priv->uring_max_cq_ready = cq_ready;
         ainput_uring_debug_cqe(pInfo, type, result, flags);
         io_uring_cqe_seen(&priv->ring, cqe);
-        if (type == AINPUT_URING_POLL) {
-            if (result < 0 && !saved_error)
-                saved_error = -result;
-            continue;
-        }
-        if (type == AINPUT_URING_READ_0 || type == AINPUT_URING_READ_1) {
-            unsigned int completed =
-                (unsigned int)(type - AINPUT_URING_READ_0);
-            int read_result = result;
-
-            if (priv->uring_debug && !priv->chain_inflight)
-                xf86Msg(X_WARNING,
-                        "%s: io_uring debug invariant: one-shot CQE without "
-                        "an in-flight chain\n", pInfo->name);
-            priv->chain_inflight = 0;
-            if (read_result < 0) {
-                if (read_result == -EAGAIN) {
-                    if (!priv->linked_fallback) {
-                        priv->linked_fallback = 1;
-                        xf86Msg(X_WARNING,
-                                "%s: direct io_uring read returned EAGAIN; "
-                                "using linked poll/read fallback\n",
-                                pInfo->name);
-                    }
-                    result = ainput_uring_submit_oneshot(pInfo, completed);
-                    if (result < 0)
-                        saved_error = -result;
-                    if (saved_error)
-                        break;
-                    errno = EAGAIN;
-                    return -1;
-                }
-                if (!saved_error || saved_error == ECANCELED) {
-                    xf86Msg(X_WARNING,
-                            "%s: io_uring one-shot read CQE failed: %s\n",
-                            pInfo->name, strerror(-read_result));
-                    saved_error = -read_result;
-                }
-                break;
-            }
-            if ((size_t)read_result > sizeof(priv->event_buffer[completed])) {
-                saved_error = EOVERFLOW;
-                break;
-            }
-            if ((size_t)read_result % sizeof(struct input_event) != 0) {
-                saved_error = EPROTO;
-                break;
-            }
-
-            *events_out = priv->event_buffer[completed];
-            if (read_result == 0)
-                return 0;
-
-            result = ainput_uring_submit_oneshot(pInfo, completed ^ 1U);
-            if (result < 0) {
-                priv->deferred_read_error = -result;
-            }
-            return read_result;
-        }
         if (type == AINPUT_URING_READ_MULTISHOT) {
             unsigned int bid;
 
@@ -1353,6 +1299,65 @@ static inline ssize_t ainput_read_event_batch_uring(
             priv->held_buffer = (int)bid;
             *events_out = priv->multishot_buffers[bid];
             return result;
+        }
+        if (type == AINPUT_URING_POLL) {
+            if (result < 0 && !saved_error)
+                saved_error = -result;
+            continue;
+        }
+        if (type == AINPUT_URING_READ_0 || type == AINPUT_URING_READ_1) {
+            unsigned int completed =
+                (unsigned int)(type - AINPUT_URING_READ_0);
+            int read_result = result;
+
+            if (priv->uring_debug && !priv->chain_inflight)
+                xf86Msg(X_WARNING,
+                        "%s: io_uring debug invariant: one-shot CQE without "
+                        "an in-flight chain\n", pInfo->name);
+            priv->chain_inflight = 0;
+            if (read_result < 0) {
+                if (read_result == -EAGAIN) {
+                    if (!priv->linked_fallback) {
+                        priv->linked_fallback = 1;
+                        xf86Msg(X_WARNING,
+                                "%s: direct io_uring read returned EAGAIN; "
+                                "using linked poll/read fallback\n",
+                                pInfo->name);
+                    }
+                    result = ainput_uring_submit_oneshot(pInfo, completed);
+                    if (result < 0)
+                        saved_error = -result;
+                    if (saved_error)
+                        break;
+                    errno = EAGAIN;
+                    return -1;
+                }
+                if (!saved_error || saved_error == ECANCELED) {
+                    xf86Msg(X_WARNING,
+                            "%s: io_uring one-shot read CQE failed: %s\n",
+                            pInfo->name, strerror(-read_result));
+                    saved_error = -read_result;
+                }
+                break;
+            }
+            if ((size_t)read_result > sizeof(priv->event_buffer[completed])) {
+                saved_error = EOVERFLOW;
+                break;
+            }
+            if ((size_t)read_result % sizeof(struct input_event) != 0) {
+                saved_error = EPROTO;
+                break;
+            }
+
+            *events_out = priv->event_buffer[completed];
+            if (read_result == 0)
+                return 0;
+
+            result = ainput_uring_submit_oneshot(pInfo, completed ^ 1U);
+            if (result < 0) {
+                priv->deferred_read_error = -result;
+            }
+            return read_result;
         }
         xf86Msg(X_ERROR,
                 "%s: io_uring CQE has unknown user_data=%llu res=%d "
@@ -1437,19 +1442,20 @@ static inline int ainput_event_source_drained(AInputPriv *priv, ssize_t len)
 static int ainput_discard_backlog(InputInfoPtr pInfo)
 {
     AInputPriv *priv = pInfo->private;
-    for (unsigned int i = 0; i < 8; i++) {
+    for (unsigned int i = 0; i < AINPUT_RESYNC_BATCH_BUDGET; i++) {
         struct input_event *events;
         ssize_t len = ainput_read_event_batch_read(pInfo, &events);
         if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             ainput_begin_resync(priv);
-            return 1;
+            return AINPUT_RESYNC_DRAINED;
         }
         if (len <= 0) {
             if (len == 0) errno = ENODEV;
             return -1;
         }
     }
-    return 0;
+    /* Keep the timer alive and continue draining on the next tick. */
+    return AINPUT_RESYNC_MORE;
 }
 
 #if !defined(AINPUT_UNIT_TEST) || defined(AINPUT_TEST_TIMERS)
@@ -1468,7 +1474,7 @@ static CARD32 ainput_resume_timer(OsTimerPtr timer, CARD32 now, void *arg)
     if (!pInfo->dev->enabled)
         return 1;
     drained = ainput_discard_backlog(pInfo);
-    if (drained == 0)
+    if (drained == AINPUT_RESYNC_MORE)
         return 1;
     if (drained < 0) {
         ainput_report_read_end(pInfo, -1);
@@ -1739,7 +1745,9 @@ static void ainput_read_keyboard(InputInfoPtr pInfo)
 
             if (ev->type == EV_SYN && ev->code == SYN_REPORT)
             {
-                ainput_flush_pending_keys(pInfo, ainput_server_timestamp());
+                if (priv->pending_event_count)
+                    ainput_flush_pending_keys(pInfo,
+                                               ainput_server_timestamp());
                 continue;
             }
 
@@ -1904,10 +1912,13 @@ static void ainput_read_relative_mouse(InputInfoPtr pInfo)
             if (ev->code != SYN_REPORT)
                 continue;
 
-            CARD32 report_ms = ainput_server_timestamp();
+            CARD32 report_ms = 0;
+            int report_time_valid = 0;
 
             if (acc_x != 0 || acc_y != 0)
             {
+                report_ms = ainput_server_timestamp();
+                report_time_valid = 1;
                 ainput_post_relative_motion(dev, motion_mask,
                                             (double)acc_x * sens,
                                             (double)acc_y * sens,
@@ -1918,7 +1929,11 @@ static void ainput_read_relative_mouse(InputInfoPtr pInfo)
                 acc_y = 0;
             }
 
-            ainput_flush_pending_pointer(pInfo, report_ms);
+            if (priv->pending_event_count) {
+                if (!report_time_valid)
+                    report_ms = ainput_server_timestamp();
+                ainput_flush_pending_pointer(pInfo, report_ms);
+            }
         }
 
         ainput_uring_recycle_buffer(priv);
@@ -2059,10 +2074,13 @@ static void ainput_read_absolute_mouse(InputInfoPtr pInfo)
                     break;
 
                 double sens = priv->effective_sensitivity;
-                CARD32 report_ms = ainput_server_timestamp();
+                CARD32 report_ms = 0;
+                int report_time_valid = 0;
 
                 if (priv->acc_x != 0 || priv->acc_y != 0)
                 {
+                    report_ms = ainput_server_timestamp();
+                    report_time_valid = 1;
                     double dx = (double)priv->acc_x * sens;
                     double dy = (double)priv->acc_y * sens;
 
@@ -2090,16 +2108,25 @@ static void ainput_read_absolute_mouse(InputInfoPtr pInfo)
                     priv->has_last_abs |= priv->has_abs_event;
                     priv->has_abs_event = 0;
 
-                    if (delta_x != 0 || delta_y != 0)
+                    if (delta_x != 0 || delta_y != 0) {
+                        if (!report_time_valid) {
+                            report_ms = ainput_server_timestamp();
+                            report_time_valid = 1;
+                        }
                         ainput_post_relative_motion(dev, motion_mask,
                                                     (double)delta_x * sens,
                                                     (double)delta_y * sens,
                                                     (double)delta_x,
                                                     (double)delta_y,
                                                     report_ms);
+                    }
                 }
 
-                ainput_flush_pending_pointer(pInfo, report_ms);
+                if (priv->pending_event_count) {
+                    if (!report_time_valid)
+                        report_ms = ainput_server_timestamp();
+                    ainput_flush_pending_pointer(pInfo, report_ms);
+                }
                 break;
             }
         }
