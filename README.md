@@ -689,6 +689,8 @@ your server; neither patch changes AnbryInput itself.
 > TTY or remote shell available for recovery. Restart the X server when
 > validating a build for normal use.
 
+## THE PATCH IS CURRENTLY NOT APPLYING TO XLIBRE (2.1.0)
+
 Apply the matching direct-path patch first and the hot-reload patch second.
 For Xorg:
 
