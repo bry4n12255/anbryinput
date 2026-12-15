@@ -1,10 +1,428 @@
+diff --git a/dix/eventconvert.c b/dix/eventconvert.c
+index 8e830c5..39723f0 100644
+--- a/dix/eventconvert.c
++++ b/dix/eventconvert.c
+@@ -55,7 +55,11 @@ static int countValuators(DeviceEvent *ev, int *first);
+ static int getValuatorEvents(DeviceEvent *ev, deviceValuator * xv);
+ static int eventToKeyButtonPointer(DeviceEvent *ev, xEvent **xi, int *count);
+ static int eventToDeviceChanged(DeviceChangedEvent *ev, xEvent **dcce);
++static int eventToDeviceEventBuf(DeviceEvent *ev, xEvent **xi,
++                                 void *buf, size_t buf_size);
+ static int eventToDeviceEvent(DeviceEvent *ev, xEvent **xi);
++static int eventToRawEventBuf(RawDeviceEvent *ev, xEvent **xi,
++                              void *buf, size_t buf_size);
+ static int eventToRawEvent(RawDeviceEvent *ev, xEvent **xi);
+ static int eventToBarrierEvent(BarrierEvent *ev, xEvent **xi);
+ static int eventToTouchOwnershipEvent(TouchOwnershipEvent *ev, xEvent **xi);
+@@ -103,7 +107,8 @@ EventIsKeyRepeat(xEvent *event)
+  * @return Success or the matching error code.
+  */
+ int
+-EventToCore(InternalEvent *event, xEvent **core_out, int *count_out)
++EventToCoreInto(InternalEvent *event, xEvent *buf,
++                xEvent **core_out, int *count_out)
+ {
+     xEvent *core = NULL;
+     int count = 0;
+@@ -134,9 +139,15 @@ EventToCore(InternalEvent *event, xEvent **core_out, int *count_out)
+             goto out;
+         }
+ 
+-        core = calloc(1, sizeof(*core));
+-        if (!core)
+-            return BadAlloc;
++        if (buf) {
++            memset(buf, 0, sizeof(*buf));
++            core = buf;
++        }
++        else {
++            core = calloc(1, sizeof(*core));
++            if (!core)
++                return BadAlloc;
++        }
+         count = 1;
+         core->u.u.type = e->type - ET_KeyPress + KeyPress;
+         core->u.u.detail = e->detail.key & 0xFF;
+@@ -185,6 +196,12 @@ EventToCore(InternalEvent *event, xEvent **core_out, int *count_out)
+     return ret;
+ }
+ 
++int
++EventToCore(InternalEvent *event, xEvent **core_out, int *count_out)
++{
++    return EventToCoreInto(event, NULL, core_out, count_out);
++}
++
+ /**
+  * Convert the given event to the respective XI 1.x event and store it in
+  * xi. xi is allocated on demand and must be freed by the caller.
+@@ -260,6 +277,33 @@ EventToXI(InternalEvent *ev, xEvent **xi, int *count)
+  *
+  * @return Success or the error code.
+  */
++int
++EventToXI2Into(InternalEvent *ev, void *buf, size_t buf_size, xEvent **xi)
++{
++    switch (ev->any.type) {
++    case ET_Motion:
++    case ET_ButtonPress:
++    case ET_ButtonRelease:
++    case ET_KeyPress:
++    case ET_KeyRelease:
++    case ET_TouchBegin:
++    case ET_TouchUpdate:
++    case ET_TouchEnd:
++        return eventToDeviceEventBuf(&ev->device_event, xi, buf, buf_size);
++    case ET_RawKeyPress:
++    case ET_RawKeyRelease:
++    case ET_RawButtonPress:
++    case ET_RawButtonRelease:
++    case ET_RawMotion:
++    case ET_RawTouchBegin:
++    case ET_RawTouchUpdate:
++    case ET_RawTouchEnd:
++        return eventToRawEventBuf(&ev->raw_event, xi, buf, buf_size);
++    default:
++        return EventToXI2(ev, xi);
++    }
++}
++
+ int
+ EventToXI2(InternalEvent *ev, xEvent **xi)
+ {
+@@ -663,7 +707,8 @@ count_bits(unsigned char *ptr, int len)
+ }
+ 
+ static int
+-eventToDeviceEvent(DeviceEvent *ev, xEvent **xi)
++eventToDeviceEventBuf(DeviceEvent *ev, xEvent **xi,
++                      void *buf, size_t buf_size)
+ {
+     int len = sizeof(xXIDeviceEvent);
+     xXIDeviceEvent *xde;
+@@ -682,9 +727,15 @@ eventToDeviceEvent(DeviceEvent *ev, xEvent **xi)
+     vallen = bytes_to_int32(bits_to_bytes(MAX_VALUATORS));
+     len += vallen * 4;          /* valuators mask */
+ 
+-    *xi = calloc(1, len);
+-    if (*xi == NULL)
+-        return BadAlloc;
++    if (buf && (size_t)len <= buf_size) {
++        memset(buf, 0, (size_t)len);
++        *xi = (xEvent *)buf;
++    }
++    else {
++        *xi = calloc(1, len);
++        if (*xi == NULL)
++            return BadAlloc;
++    }
+     xde = (xXIDeviceEvent *) * xi;
+     xde->type = GenericEvent;
+     xde->extension = IReqCode;
+@@ -746,6 +797,12 @@ eventToDeviceEvent(DeviceEvent *ev, xEvent **xi)
+     return Success;
+ }
+ 
++static int
++eventToDeviceEvent(DeviceEvent *ev, xEvent **xi)
++{
++    return eventToDeviceEventBuf(ev, xi, NULL, 0);
++}
++
+ static int
+ eventToTouchOwnershipEvent(TouchOwnershipEvent *ev, xEvent **xi)
+ {
+@@ -770,7 +827,8 @@ eventToTouchOwnershipEvent(TouchOwnershipEvent *ev, xEvent **xi)
+ }
+ 
+ static int
+-eventToRawEvent(RawDeviceEvent *ev, xEvent **xi)
++eventToRawEventBuf(RawDeviceEvent *ev, xEvent **xi,
++                   void *buf, size_t buf_size)
+ {
+     xXIRawEvent *raw;
+     int vallen, nvals;
+@@ -784,9 +842,15 @@ eventToRawEvent(RawDeviceEvent *ev, xEvent **xi)
+     vallen = bytes_to_int32(bits_to_bytes(MAX_VALUATORS));
+     len += vallen * 4;          /* valuators mask */
+ 
+-    *xi = calloc(1, len);
+-    if (*xi == NULL)
+-        return BadAlloc;
++    if (buf && (size_t)len <= buf_size) {
++        memset(buf, 0, (size_t)len);
++        *xi = (xEvent *)buf;
++    }
++    else {
++        *xi = calloc(1, len);
++        if (*xi == NULL)
++            return BadAlloc;
++    }
+     raw = (xXIRawEvent *) * xi;
+     raw->type = GenericEvent;
+     raw->extension = IReqCode;
+@@ -815,6 +879,12 @@ eventToRawEvent(RawDeviceEvent *ev, xEvent **xi)
+     return Success;
+ }
+ 
++static int
++eventToRawEvent(RawDeviceEvent *ev, xEvent **xi)
++{
++    return eventToRawEventBuf(ev, xi, NULL, 0);
++}
++
+ static int
+ eventToBarrierEvent(BarrierEvent *ev, xEvent **xi)
+ {
+diff --git a/dix/events.c b/dix/events.c
+index 813830f..e5c12bd 100644
+--- a/dix/events.c
++++ b/dix/events.c
+@@ -2477,11 +2477,16 @@ void
+ DeliverRawEvent(RawDeviceEvent *ev, DeviceIntPtr device)
+ {
+     GrabPtr grab = device->deviceGrab.grab;
++    union {
++        xEvent ev;
++        uint8_t bytes[256];
++        uint64_t align;
++    } xi_buf;
+     xEvent *xi;
+     int i, rc;
+     int filter;
+ 
+-    rc = EventToXI2((InternalEvent *) ev, (xEvent **) &xi);
++    rc = EventToXI2Into((InternalEvent *) ev, xi_buf.bytes, sizeof(xi_buf), &xi);
+     if (rc != Success) {
+         ErrorF("[Xi] %s: XI2 conversion failed in %s (%d)\n",
+                __func__, device->name, rc);
+@@ -2520,7 +2525,8 @@ DeliverRawEvent(RawDeviceEvent *ev, DeviceIntPtr device)
+         }
+     }
+ 
+-    free(xi);
++    if (xi != &xi_buf.ev)
++        free(xi);
+ }
+ 
+ /* If the event goes to dontClient, don't send it and return 0.  if
+@@ -2833,6 +2839,11 @@ static int
+ DeliverOneEvent(InternalEvent *event, DeviceIntPtr dev, enum InputLevel level,
+                 WindowPtr win, Window child, GrabPtr grab)
+ {
++    union {
++        xEvent ev;
++        uint8_t bytes[256];
++        uint64_t align;
++    } xE_buf;
+     xEvent *xE = NULL;
+     int count = 0;
+     int deliveries = 0;
+@@ -2840,14 +2851,14 @@ DeliverOneEvent(InternalEvent *event, DeviceIntPtr dev, enum InputLevel level,
+ 
+     switch (level) {
+     case XI2:
+-        rc = EventToXI2(event, &xE);
++        rc = EventToXI2Into(event, xE_buf.bytes, sizeof(xE_buf), &xE);
+         count = 1;
+         break;
+     case XI:
+         rc = EventToXI(event, &xE, &count);
+         break;
+     case CORE:
+-        rc = EventToCore(event, &xE, &count);
++        rc = EventToCoreInto(event, &xE_buf.ev, &xE, &count);
+         break;
+     default:
+         rc = BadImplementation;
+@@ -2856,7 +2867,8 @@ DeliverOneEvent(InternalEvent *event, DeviceIntPtr dev, enum InputLevel level,
+ 
+     if (rc == Success) {
+         deliveries = DeliverEvent(dev, xE, count, win, child, grab);
+-        free(xE);
++        if (xE != &xE_buf.ev)
++            free(xE);
+     }
+     else
+         BUG_WARN_MSG(rc != BadMatch,
+@@ -3834,6 +3846,11 @@ ActivatePassiveGrab(DeviceIntPtr device, GrabPtr grab, InternalEvent *event,
+                     InternalEvent *real_event)
+ {
+     SpritePtr pSprite = device->spriteInfo->sprite;
++    union {
++        xEvent ev;
++        uint8_t bytes[256];
++        uint64_t align;
++    } xE_buf;
+     xEvent *xE = NULL;
+     int count;
+     int rc;
+@@ -3856,7 +3873,7 @@ ActivatePassiveGrab(DeviceIntPtr device, GrabPtr grab, InternalEvent *event,
+     }
+ 
+     if (grab->grabtype == CORE) {
+-        rc = EventToCore(event, &xE, &count);
++        rc = EventToCoreInto(event, &xE_buf.ev, &xE, &count);
+         if (rc != Success) {
+             BUG_WARN_MSG(rc != BadMatch, "[dix] %s: core conversion failed"
+                          "(%d, %d).\n", device->name, event->any.type, rc);
+@@ -3864,7 +3881,7 @@ ActivatePassiveGrab(DeviceIntPtr device, GrabPtr grab, InternalEvent *event,
+         }
+     }
+     else if (grab->grabtype == XI2) {
+-        rc = EventToXI2(event, &xE);
++        rc = EventToXI2Into(event, xE_buf.bytes, sizeof(xE_buf), &xE);
+         if (rc != Success) {
+             if (rc != BadMatch)
+                 BUG_WARN_MSG(rc != BadMatch, "[dix] %s: XI2 conversion failed"
+@@ -3894,7 +3911,8 @@ ActivatePassiveGrab(DeviceIntPtr device, GrabPtr grab, InternalEvent *event,
+                         GetEventFilter(device, xE), grab);
+     }
+ 
+-    free(xE);
++    if (xE != &xE_buf.ev)
++        free(xE);
+     return TRUE;
+ }
+ 
+@@ -4260,6 +4278,12 @@ DeliverFocusedEvent(DeviceIntPtr keybd, InternalEvent *event, WindowPtr window)
+     DeviceIntPtr ptr;
+     WindowPtr focus = keybd->focus->win;
+     BOOL sendCore = (IsMaster(keybd) && keybd->coreEvents);
++    union {
++        xEvent ev;
++        uint8_t bytes[256];
++        uint64_t align;
++    } xi2_buf;
++    xEvent core_buf;
+     xEvent *core = NULL, *xE = NULL, *xi2 = NULL;
+     int count, rc;
+     int deliveries = 0;
+@@ -4280,7 +4304,7 @@ DeliverFocusedEvent(DeviceIntPtr keybd, InternalEvent *event, WindowPtr window)
+     /* just deliver it to the focus window */
+     ptr = GetMaster(keybd, POINTER_OR_FLOAT);
+ 
+-    rc = EventToXI2(event, &xi2);
++    rc = EventToXI2Into(event, xi2_buf.bytes, sizeof(xi2_buf), &xi2);
+     if (rc == Success) {
+         /* XXX: XACE */
+         int filter = GetEventFilter(keybd, xi2);
+@@ -4312,7 +4336,7 @@ DeliverFocusedEvent(DeviceIntPtr keybd, InternalEvent *event, WindowPtr window)
+              keybd->name, event->any.type, rc);
+ 
+     if (sendCore) {
+-        rc = EventToCore(event, &core, &count);
++        rc = EventToCoreInto(event, &core_buf, &core, &count);
+         if (rc == Success) {
+             if (XaceHook(XACE_SEND_ACCESS, NULL, keybd, focus, core, count) ==
+                 Success) {
+@@ -4331,9 +4355,11 @@ DeliverFocusedEvent(DeviceIntPtr keybd, InternalEvent *event, WindowPtr window)
+     }
+ 
+  unwind:
+-    free(core);
++    if (core != &core_buf)
++        free(core);
+     free(xE);
+-    free(xi2);
++    if (xi2 != &xi2_buf.ev)
++        free(xi2);
+     return;
+ }
+ 
+@@ -4342,6 +4368,11 @@ DeliverOneGrabbedEvent(InternalEvent *event, DeviceIntPtr dev,
+                        enum InputLevel level)
+ {
+     SpritePtr pSprite = dev->spriteInfo->sprite;
++    union {
++        xEvent ev;
++        uint8_t bytes[256];
++        uint64_t align;
++    } xE_buf;
+     int rc;
+     xEvent *xE = NULL;
+     int count = 0;
+@@ -4356,7 +4387,7 @@ DeliverOneGrabbedEvent(InternalEvent *event, DeviceIntPtr dev,
+ 
+     switch (level) {
+     case XI2:
+-        rc = EventToXI2(event, &xE);
++        rc = EventToXI2Into(event, xE_buf.bytes, sizeof(xE_buf), &xE);
+         count = 1;
+         if (rc == Success) {
+             int evtype = xi2_get_type(xE);
+@@ -4375,7 +4406,7 @@ DeliverOneGrabbedEvent(InternalEvent *event, DeviceIntPtr dev,
+             filter = GetEventFilter(dev, xE);
+         break;
+     case CORE:
+-        rc = EventToCore(event, &xE, &count);
++        rc = EventToCoreInto(event, &xE_buf.ev, &xE, &count);
+         mask = grab->eventMask;
+         if (rc == Success)
+             filter = GetEventFilter(dev, xE);
+@@ -4402,7 +4433,8 @@ DeliverOneGrabbedEvent(InternalEvent *event, DeviceIntPtr dev,
+                      "%s: conversion to mode %d failed on %d with %d\n",
+                      dev->name, level, event->any.type, rc);
+ 
+-    free(xE);
++    if (xE != &xE_buf.ev)
++        free(xE);
+     return deliveries;
+ }
+ 
 diff --git a/dix/getevents.c b/dix/getevents.c
+index 32bafe2..9e57ce1 100644
 --- a/dix/getevents.c
 +++ b/dix/getevents.c
-@@ -1292,6 +1292,61 @@
+@@ -558,7 +558,11 @@ updateMotionHistory(DeviceIntPtr pDev, CARD32 ms, ValuatorMask *mask,
+         memcpy(buff, &ms, sizeof(Time));
+         buff += sizeof(Time);
+ 
+-        memset(buff, 0, sizeof(INT32) * 3 * MAX_VALUATORS);
++        {
++            size_t clear_axes = v->numAxes <= MAX_VALUATORS ?
++                (size_t)v->numAxes : (size_t)MAX_VALUATORS;
++            memset(buff, 0, sizeof(INT32) * 3 * clear_axes);
++        }
+ 
+         for (i = 0; i < v->numAxes; i++) {
+             int val;
+@@ -589,16 +593,23 @@ updateMotionHistory(DeviceIntPtr pDev, CARD32 ms, ValuatorMask *mask,
+ 
+         memset(buff, 0, sizeof(INT32) * pDev->valuator->numAxes);
+ 
+-        for (i = 0; i < MAX_VALUATORS; i++) {
+-            int val;
+-
+-            if (valuator_mask_size(mask) <= i || !valuator_mask_isset(mask, i)) {
++        {
++            int max_axis = valuator_mask_size(mask);
++            if (max_axis > pDev->valuator->numAxes)
++                max_axis = pDev->valuator->numAxes;
++            if (max_axis > MAX_VALUATORS)
++                max_axis = MAX_VALUATORS;
++            for (i = 0; i < max_axis; i++) {
++                int val;
++
++                if (!valuator_mask_isset(mask, i)) {
++                    buff += sizeof(INT32);
++                    continue;
++                }
++                val = valuators[i];
++                memcpy(buff, &val, sizeof(INT32));
+                 buff += sizeof(INT32);
+-                continue;
+             }
+-            val = valuators[i];
+-            memcpy(buff, &val, sizeof(INT32));
+-            buff += sizeof(INT32);
+         }
+     }
+ 
+@@ -1292,6 +1303,61 @@ QueuePointerEvents(DeviceIntPtr device, int type,
      queueEventList(device, InputEventList, nevents);
  }
-
+ 
 +void
 +QueueAInputKeyAtTime(DeviceIntPtr device, int keycode, int is_down, CARD32 ms)
 +{
@@ -63,7 +481,7 @@ diff --git a/dix/getevents.c b/dix/getevents.c
  /**
   * Helper function for GetPointerEvents, which only generates motion and
   * raw motion events for the slave device: does not update the master device.
-@@ -1339,9 +1394,9 @@
+@@ -1339,9 +1405,9 @@ QueuePointerEvents(DeviceIntPtr device, int type,
   * @return the number of events written into events.
   */
  static int
@@ -76,15 +494,15 @@ diff --git a/dix/getevents.c b/dix/getevents.c
  {
      int num_events = 0;
      DeviceEvent *event;
-@@ -1349,7 +1404,6 @@
+@@ -1349,7 +1415,6 @@ fill_pointer_events(InternalEvent *events, DeviceIntPtr pDev, int type,
      double screenx = 0.0, screeny = 0.0;        /* desktop coordinate system */
      double devx = 0.0, devy = 0.0;      /* desktop-wide in device coords */
      int sx = 0, sy = 0;                 /* for POINTER_SCREEN */
 -    ValuatorMask mask;
      ScreenPtr scr;
      int num_barrier_events = 0;
-
-@@ -1360,14 +1414,14 @@
+ 
+@@ -1360,14 +1425,14 @@ fill_pointer_events(InternalEvent *events, DeviceIntPtr pDev, int type,
                     pDev->id);
              return 0;
          }
@@ -101,33 +519,31 @@ diff --git a/dix/getevents.c b/dix/getevents.c
              ErrorF
                  ("[dix] button event with valuator from device %d without valuators\n",
                   pDev->id);
-@@ -1378,8 +1432,6 @@
+@@ -1378,8 +1443,6 @@ fill_pointer_events(InternalEvent *events, DeviceIntPtr pDev, int type,
          return 0;
      }
-
+ 
 -    valuator_mask_copy(&mask, mask_in);
 -
      if ((flags & POINTER_NORAW) == 0) {
          raw = &events->raw_event;
          events++;
-@@ -1390,38 +1442,41 @@
+@@ -1390,38 +1453,41 @@ fill_pointer_events(InternalEvent *events, DeviceIntPtr pDev, int type,
          if (flags & POINTER_EMULATED)
              raw->flags = XIPointerEmulated;
-
+ 
 -        set_raw_valuators(raw, &mask, TRUE, raw->valuators.data_raw);
--    }
--
--    valuator_mask_drop_unaccelerated(&mask);
 +        set_raw_valuators(raw, mask, TRUE, raw->valuators.data_raw);
-+    }
-+
+     }
+ 
+-    valuator_mask_drop_unaccelerated(&mask);
 +    if (clear_unaccelerated)
 +        valuator_mask_drop_unaccelerated(mask);
 +    else
 +        mask->has_unaccelerated = FALSE;
-
+ 
      /* valuators are in driver-native format (rel or abs) */
-
+ 
      if (flags & POINTER_ABSOLUTE) {
          if (flags & (POINTER_SCREEN | POINTER_DESKTOP)) {    /* valuators are in screen/desktop coords */
 -            sx = valuator_mask_get(&mask, 0);
@@ -137,7 +553,7 @@ diff --git a/dix/getevents.c b/dix/getevents.c
 +            sy = valuator_mask_get(mask, 1);
 +            scale_from_screen(pDev, mask, flags);
          }
-
+ 
 -        transformAbsolute(pDev, &mask);
 -        clipAbsolute(pDev, &mask);
 +        transformAbsolute(pDev, mask);
@@ -149,62 +565,59 @@ diff --git a/dix/getevents.c b/dix/getevents.c
      else {
 -        transformRelative(pDev, &mask);
 +        transformRelative(pDev, mask);
-
+ 
          if (flags & POINTER_ACCELERATE)
 -            accelPointer(pDev, &mask, ms);
 +            accelPointer(pDev, mask, ms);
          if ((flags & POINTER_NORAW) == 0 && raw)
 -            set_raw_valuators(raw, &mask, FALSE, raw->valuators.data);
--
--        moveRelative(pDev, flags, &mask);
 +            set_raw_valuators(raw, mask, FALSE, raw->valuators.data);
-+
+ 
+-        moveRelative(pDev, flags, &mask);
 +        moveRelative(pDev, flags, mask);
      }
-
+ 
      /* valuators are in device coordinate system in absolute coordinates */
 -    scale_to_desktop(pDev, &mask, &devx, &devy, &screenx, &screeny);
 +    scale_to_desktop(pDev, mask, &devx, &devy, &screenx, &screeny);
-
+ 
      /* #53037 XWarpPointer's scaling back and forth between screen and
         device may leave us with rounding errors. End result is that the
-@@ -1436,7 +1491,7 @@
+@@ -1436,7 +1502,7 @@ fill_pointer_events(InternalEvent *events, DeviceIntPtr pDev, int type,
      }
-
+ 
      scr = positionSprite(pDev, (flags & POINTER_ABSOLUTE) ? Absolute : Relative,
 -                         &mask, &devx, &devy, &screenx, &screeny,
 +                         mask, &devx, &devy, &screenx, &screeny,
                           &num_barrier_events, events);
      num_events += num_barrier_events;
      events += num_barrier_events;
-@@ -1444,11 +1499,11 @@
+@@ -1444,11 +1510,11 @@ fill_pointer_events(InternalEvent *events, DeviceIntPtr pDev, int type,
      /* screenx, screeny are in desktop coordinates,
         mask is in device coordinates per-screen (the event data)
         devx/devy is in device coordinate desktop-wide */
 -    updateHistory(pDev, &mask, ms);
--
--    clipValuators(pDev, &mask);
--
--    storeLastValuators(pDev, &mask, 0, 1, devx, devy);
 +    updateHistory(pDev, mask, ms);
-+
+ 
+-    clipValuators(pDev, &mask);
 +    clipValuators(pDev, mask);
-+
+ 
+-    storeLastValuators(pDev, &mask, 0, 1, devx, devy);
 +    storeLastValuators(pDev, mask, 0, 1, devx, devy);
-
+ 
      /* Update the MD's coordinates, which are always in desktop space. */
      if (!IsMaster(pDev) && !IsFloating(pDev)) {
-@@ -1486,10 +1541,22 @@
+@@ -1486,12 +1552,24 @@ fill_pointer_events(InternalEvent *events, DeviceIntPtr pDev, int type,
          if (flags & POINTER_EMULATED)
              event->flags = XIPointerEmulated;
-
+ 
 -        set_valuators(pDev, event, &mask);
 +        set_valuators(pDev, event, mask);
      }
-
+ 
      return num_events;
-+}
-+
+ }
+ 
 +static int
 +fill_pointer_events(InternalEvent *events, DeviceIntPtr pDev, int type,
 +                    int buttons, CARD32 ms, int flags,
@@ -215,10 +628,15 @@ diff --git a/dix/getevents.c b/dix/getevents.c
 +    valuator_mask_copy(&mask, mask_in);
 +    return fill_pointer_events_mutable(events, pDev, type, buttons, ms, flags,
 +                                       &mask, TRUE);
- }
-
++}
++
  /**
-@@ -1612,10 +1679,24 @@
+  * Generate events for each scroll axis that changed between before/after
+  * for the device.
+@@ -1609,11 +1687,25 @@ emulate_scroll_button_events(InternalEvent *events,
+  *
+  * master->last.valuators[x] for x > 2 is undefined.
+  */
 +static int
 +ainput_get_pointer_events_at_time(InternalEvent *events, DeviceIntPtr pDev,
 +                                  int type, int buttons, int flags,
@@ -242,12 +660,52 @@ diff --git a/dix/getevents.c b/dix/getevents.c
      int num_events = 0, nev_tmp;
      ValuatorMask mask;
      ValuatorMask scroll;
-     int i;
-     int realtype = type;
-@@ -1720,6 +1801,63 @@
-     }
-
+@@ -1722,6 +1814,251 @@ GetPointerEvents(InternalEvent *events, DeviceIntPtr pDev, int type,
      return num_events;
+ }
+ 
++static inline Bool
++ainput_transform_is_identity(const struct pixman_f_transform *m)
++{
++    return m->m[0][0] == 1.0 && m->m[0][1] == 0.0 && m->m[0][2] == 0.0 &&
++           m->m[1][0] == 0.0 && m->m[1][1] == 1.0 && m->m[1][2] == 0.0 &&
++           m->m[2][0] == 0.0 && m->m[2][1] == 0.0 && m->m[2][2] == 1.0;
++}
++
++static void
++ainput_fill_motion_pair(DeviceIntPtr device, RawDeviceEvent *raw,
++                        DeviceEvent *event, double dx, double dy,
++                        double raw_dx, double raw_dy, Bool has_x, Bool has_y,
++                        double screenx, double screeny, ScreenPtr scr,
++                        CARD32 ms)
++{
++    init_raw(device, raw, ms, MotionNotify, 0);
++    raw->valuators.mask[0] = 0x03;
++    raw->valuators.data_raw[0] = raw_dx;
++    raw->valuators.data_raw[1] = raw_dy;
++    if (has_x)
++        raw->valuators.data[0] = dx;
++    if (has_y)
++        raw->valuators.data[1] = dy;
++
++    init_device_event(event, device, ms, EVENT_SOURCE_NORMAL);
++    event->type = ET_Motion;
++    event->detail.button = 0;
++    event_set_root_coordinates(event, screenx - scr->x, screeny - scr->y);
++    if (has_x) {
++        SetBit(event->valuators.mask, 0);
++        event->valuators.data[0] = screenx - scr->x;
++    }
++    else {
++        event->valuators.data[0] = device->valuator->axisVal[0];
++    }
++    if (has_y) {
++        SetBit(event->valuators.mask, 1);
++        event->valuators.data[1] = screeny - scr->y;
++    }
++    else {
++        event->valuators.data[1] = device->valuator->axisVal[1];
++    }
 +}
 +
 +void
@@ -256,11 +714,82 @@ diff --git a/dix/getevents.c b/dix/getevents.c
 +{
 +    InternalEvent *events = InputEventList;
 +    InternalEvent *out;
++    InternalEvent *raw_slot;
++    InternalEvent *event_slot;
++    DeviceIntPtr master;
++    ScreenPtr scr;
 +    ValuatorMask mask;
 +    int num_events = 0;
 +    if (!device || !device->enabled || !device->valuator ||
-+        device->valuator->numAxes < 2 || !miPointerGetScreen(device))
++        device->valuator->numAxes < 2)
 +        return;
++    scr = miPointerGetScreen(device);
++    if (!scr)
++        return;
++
++#ifdef XSERVER_DTRACE
++    if (XSERVER_INPUT_EVENT_ENABLED()) {
++        uint8_t dtrace_mask[1] = { 0x03 };
++        double dtrace_vals[2] = { dx, dy };
++        XSERVER_INPUT_EVENT(device->id, MotionNotify, 0, POINTER_RELATIVE, 2,
++                            dtrace_mask, dtrace_vals);
++    }
++#endif
++
++    master = GetMaster(device, MASTER_POINTER);
++    if (!IsMaster(device) && !IsFloating(device) && master && master->last.slave == device &&
++        valuator_get_mode(device, 0) == Relative &&
++        valuator_get_mode(device, 1) == Relative &&
++        device->valuator->axes[0].min_value >= device->valuator->axes[0].max_value &&
++        device->valuator->axes[1].min_value >= device->valuator->axes[1].max_value &&
++        ainput_transform_is_identity(&device->relative_transform) &&
++        mieqReserveAInputPair(ms, &raw_slot, &event_slot)) {
++        Bool has_x = (dx != 0.0);
++        Bool has_y = (dy != 0.0);
++        double screenx = has_x ? device->last.valuators[0] + dx : device->last.valuators[0];
++        double screeny = has_y ? device->last.valuators[1] + dy : device->last.valuators[1];
++        int num_barrier_events = 0;
++
++        scr = miPointerSetPosition(device, Relative, &screenx, &screeny,
++                                   &num_barrier_events, events);
++        if (device->valuator->numMotionEvents > 0 ||
++            (master->valuator && master->valuator->numMotionEvents > 0)) {
++            ValuatorMask hist_mask;
++
++            hist_mask.last_bit = has_y ? 1 : (has_x ? 0 : -1);
++            hist_mask.has_unaccelerated = FALSE;
++            hist_mask.mask[0] = (has_x ? 0x01 : 0) | (has_y ? 0x02 : 0);
++            updateHistory(device, &hist_mask, ms);
++        }
++        if (has_x)
++            device->last.valuators[0] = screenx;
++        if (has_y)
++            device->last.valuators[1] = screeny;
++        master->last.valuators[0] = screenx;
++        master->last.valuators[1] = screeny;
++
++        if (num_barrier_events == 0) {
++            ainput_fill_motion_pair(device, &raw_slot->raw_event,
++                                    &event_slot->device_event, dx, dy,
++                                    raw_dx, raw_dy, has_x, has_y,
++                                    screenx, screeny, scr, ms);
++            mieqCommitAInputPair(device, device->id);
++            return;
++        }
++        else {
++            InternalEvent raw_ev;
++            InternalEvent dev_ev;
++
++            ainput_fill_motion_pair(device, &raw_ev.raw_event,
++                                    &dev_ev.device_event, dx, dy,
++                                    raw_dx, raw_dy, has_x, has_y,
++                                    screenx, screeny, scr, ms);
++            mieqEnqueue(device, &raw_ev);
++            queueEventList(device, events, num_barrier_events);
++            mieqEnqueue(device, &dev_ev);
++            return;
++        }
++    }
 +
 +    /* Every consumer is bounded by last_bit; leave the unused tail alone. */
 +    mask.last_bit = 1;
@@ -270,12 +799,6 @@ diff --git a/dix/getevents.c b/dix/getevents.c
 +    mask.valuators[1] = dy;
 +    mask.unaccelerated[0] = raw_dx;
 +    mask.unaccelerated[1] = raw_dy;
-+
-+#ifdef XSERVER_DTRACE
-+    if (XSERVER_INPUT_EVENT_ENABLED())
-+        XSERVER_INPUT_EVENT(device->id, MotionNotify, 0, POINTER_RELATIVE, 2,
-+                            mask.mask, mask.valuators);
-+#endif
 +
 +    out = UpdateFromMaster(events, device, DEVCHANGE_POINTER_EVENT,
 +                           &num_events);
@@ -292,38 +815,177 @@ diff --git a/dix/getevents.c b/dix/getevents.c
 +                                         GetTimeInMillis());
 +}
 +
++static void
++ainput_fill_button_pair(DeviceIntPtr device, RawDeviceEvent *raw,
++                        DeviceEvent *event, int button, int is_down,
++                        double screenx, double screeny, ScreenPtr scr,
++                        CARD32 ms)
++{
++    int type = is_down ? ButtonPress : ButtonRelease;
++
++    init_raw(device, raw, ms, type, button);
++    init_device_event(event, device, ms, EVENT_SOURCE_NORMAL);
++    event->type = is_down ? ET_ButtonPress : ET_ButtonRelease;
++    if (is_down)
++        set_button_down(device, button, BUTTON_POSTED);
++    else
++        set_button_up(device, button, BUTTON_POSTED);
++    event->detail.button = button;
++    event_set_root_coordinates(event, screenx - scr->x, screeny - scr->y);
++}
++
 +void
 +QueueAInputButtonAtTime(DeviceIntPtr device, int button, int is_down, CARD32 ms)
 +{
 +    InternalEvent *events = InputEventList;
++    InternalEvent *raw_slot;
++    InternalEvent *event_slot;
++    DeviceIntPtr master;
++    ScreenPtr scr;
 +    int num_events;
 +
 +    if (!device || !device->enabled || !device->button ||
 +        button <= 0 || button >= MAX_BUTTONS)
 +        return;
++    scr = miPointerGetScreen(device);
++    if (!scr)
++        return;
++
++    master = GetMaster(device, MASTER_POINTER);
++    if ((button < 4 || button > 7) && !IsMaster(device) && !IsFloating(device) && master && master->last.slave == device &&
++        device->valuator && device->valuator->numAxes >= 2 &&
++        device->valuator->axes[0].min_value >= device->valuator->axes[0].max_value &&
++        device->valuator->axes[1].min_value >= device->valuator->axes[1].max_value &&
++        mieqReserveAInputPair(ms, &raw_slot, &event_slot)) {
++        double screenx = device->last.valuators[0];
++        double screeny = device->last.valuators[1];
++        int num_barrier_events = 0;
++
++        scr = miPointerSetPosition(device, Relative, &screenx, &screeny,
++                                   &num_barrier_events, events);
++        if (device->valuator->numMotionEvents > 0 ||
++            (master->valuator && master->valuator->numMotionEvents > 0)) {
++            ValuatorMask empty_mask;
++
++            empty_mask.last_bit = -1;
++            empty_mask.has_unaccelerated = FALSE;
++            empty_mask.mask[0] = 0;
++            updateHistory(device, &empty_mask, ms);
++        }
++        master->last.valuators[0] = screenx;
++        master->last.valuators[1] = screeny;
++
++#ifdef XSERVER_DTRACE
++        if (XSERVER_INPUT_EVENT_ENABLED())
++            XSERVER_INPUT_EVENT(device->id,
++                                is_down ? ButtonPress : ButtonRelease,
++                                button, 0, 0, NULL, NULL);
++#endif
++
++        if (num_barrier_events == 0) {
++            ainput_fill_button_pair(device, &raw_slot->raw_event,
++                                    &event_slot->device_event, button,
++                                    is_down, screenx, screeny, scr, ms);
++            mieqCommitAInputPair(device, 0);
++            return;
++        }
++        else {
++            InternalEvent raw_ev;
++            InternalEvent dev_ev;
++
++            ainput_fill_button_pair(device, &raw_ev.raw_event,
++                                    &dev_ev.device_event, button,
++                                    is_down, screenx, screeny, scr, ms);
++            mieqEnqueue(device, &raw_ev);
++            queueEventList(device, events, num_barrier_events);
++            mieqEnqueue(device, &dev_ev);
++            return;
++        }
++    }
++
 +    num_events = ainput_get_pointer_events_at_time(
 +        events, device, is_down ? ButtonPress : ButtonRelease, button, 0,
 +        NULL, ms);
 +    queueEventList(device, events, num_events);
- }
-
++}
++
  /**
+  * Generate internal events representing this proximity event and enqueue
+  * them on the event queue.
+diff --git a/include/eventconvert.h b/include/eventconvert.h
+index cf425f7..1acbc63 100644
+--- a/include/eventconvert.h
++++ b/include/eventconvert.h
+@@ -30,8 +30,10 @@
+ #include "eventstr.h"
+ 
+ _X_EXPORT int EventToCore(InternalEvent *event, xEvent **core, int *count);
++_X_EXPORT int EventToCoreInto(InternalEvent *event, xEvent *buf, xEvent **core, int *count);
+ _X_EXPORT int EventToXI(InternalEvent *ev, xEvent **xi, int *count);
+ _X_EXPORT int EventToXI2(InternalEvent *ev, xEvent **xi);
++_X_EXPORT int EventToXI2Into(InternalEvent *ev, void *buf, size_t buf_size, xEvent **xi);
+ _X_INTERNAL int GetCoreType(enum EventType type);
+ _X_INTERNAL int GetXIType(enum EventType type);
+ _X_INTERNAL int GetXI2Type(enum EventType type);
+diff --git a/include/input.h b/include/input.h
+index cdb5d5a..6222834 100644
+--- a/include/input.h
++++ b/include/input.h
+@@ -476,6 +476,21 @@ extern _X_EXPORT void QueuePointerEvents(DeviceIntPtr pDev,
+                                          int buttons,
+                                          int flags, const ValuatorMask *mask);
+ 
++extern _X_EXPORT void QueueAInputKey(DeviceIntPtr pDev,
++                                     int keycode, int is_down);
++extern _X_EXPORT void QueueAInputRelativeMotion2DRaw(DeviceIntPtr pDev,
++                                                     double dx, double dy,
++                                                     double raw_dx,
++                                                     double raw_dy);
++extern _X_EXPORT void QueueAInputKeyAtTime(DeviceIntPtr pDev,
++                                           int keycode, int is_down,
++                                           CARD32 ms);
++extern _X_EXPORT void QueueAInputRelativeMotion2DRawAtTime(
++    DeviceIntPtr pDev, double dx, double dy, double raw_dx, double raw_dy,
++    CARD32 ms);
++extern _X_EXPORT void QueueAInputButtonAtTime(DeviceIntPtr pDev, int button,
++                                              int is_down, CARD32 ms);
++
+ extern _X_EXPORT int GetKeyboardEvents(InternalEvent *events,
+                                        DeviceIntPtr pDev,
+                                        int type,
+diff --git a/mi/mi.h b/mi/mi.h
+index 8b0a231..48d8a4e 100644
+--- a/mi/mi.h
++++ b/mi/mi.h
+@@ -192,6 +192,11 @@ extern _X_EXPORT void mieqEnqueue(DeviceIntPtr /*pDev */ ,
+                                   InternalEvent *       /*e */
+     );
+ 
++extern _X_HIDDEN Bool mieqReserveAInputPair(CARD32 ms, InternalEvent **first,
++                                            InternalEvent **second);
++extern _X_HIDDEN void mieqCommitAInputPair(DeviceIntPtr pDev,
++                                           int last_motion);
++
+ extern _X_EXPORT void mieqSwitchScreen(DeviceIntPtr /* pDev */ ,
+                                        ScreenPtr /*pScreen */ ,
+                                        Bool     /*set_dequeue_screen */
 diff --git a/mi/mieq.c b/mi/mieq.c
+index c98d468..f79d4ac 100644
 --- a/mi/mieq.c
 +++ b/mi/mieq.c
-@@ -143,7 +143,7 @@
+@@ -143,7 +143,7 @@ mieqGrowQueue(EventQueuePtr eventQueue, size_t new_nevents)
          if (!evlist) {
              size_t j;
-
+ 
 -            for (j = 0; j < i; j++)
 +            for (j = eventQueue->nevents; j < i; j++)
                  FreeEventList(new_events[j].events, 1);
              free(new_events);
              return FALSE;
-@@ -267,6 +267,68 @@
+@@ -267,6 +267,68 @@ mieqEnqueue(DeviceIntPtr pDev, InternalEvent *e)
      miEventQueue.tail = (oldtail + 1) % miEventQueue.nevents;
  }
-
+ 
 +Bool
 +mieqReserveAInputPair(CARD32 ms, InternalEvent **first, InternalEvent **second)
 +{
@@ -389,43 +1051,3 @@ diff --git a/mi/mieq.c b/mi/mieq.c
  /**
   * Changes the screen reference events are being enqueued from.
   * Input events are enqueued with a screen reference and dequeued and
-diff --git a/include/input.h b/include/input.h
---- a/include/input.h
-+++ b/include/input.h
-@@ -475,6 +475,21 @@
-                                          int type,
-                                          int buttons,
-                                          int flags, const ValuatorMask *mask);
-+
-+extern _X_EXPORT void QueueAInputKey(DeviceIntPtr pDev,
-+                                     int keycode, int is_down);
-+extern _X_EXPORT void QueueAInputRelativeMotion2DRaw(DeviceIntPtr pDev,
-+                                                     double dx, double dy,
-+                                                     double raw_dx,
-+                                                     double raw_dy);
-+extern _X_EXPORT void QueueAInputKeyAtTime(DeviceIntPtr pDev,
-+                                           int keycode, int is_down,
-+                                           CARD32 ms);
-+extern _X_EXPORT void QueueAInputRelativeMotion2DRawAtTime(
-+    DeviceIntPtr pDev, double dx, double dy, double raw_dx, double raw_dy,
-+    CARD32 ms);
-+extern _X_EXPORT void QueueAInputButtonAtTime(DeviceIntPtr pDev, int button,
-+                                              int is_down, CARD32 ms);
-
- extern _X_EXPORT int GetKeyboardEvents(InternalEvent *events,
-                                        DeviceIntPtr pDev,
-diff --git a/mi/mi.h b/mi/mi.h
---- a/mi/mi.h
-+++ b/mi/mi.h
-@@ -192,6 +192,11 @@
-                                   InternalEvent *       /*e */
-     );
-
-+extern _X_HIDDEN Bool mieqReserveAInputPair(CARD32 ms, InternalEvent **first,
-+                                            InternalEvent **second);
-+extern _X_HIDDEN void mieqCommitAInputPair(DeviceIntPtr pDev,
-+                                           int last_motion);
-+
- extern _X_EXPORT void mieqSwitchScreen(DeviceIntPtr /* pDev */ ,
-                                        ScreenPtr /*pScreen */ ,
-                                        Bool     /*set_dequeue_screen */

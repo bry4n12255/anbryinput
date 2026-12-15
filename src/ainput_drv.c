@@ -77,8 +77,8 @@ extern void QueueAInputButtonAtTime(DeviceIntPtr pDev, int button, int is_down,
 #endif
 
 #define DRIVER_VERSION 1
-#define AINPUT_VERSION_MAJOR 1
-#define AINPUT_VERSION_MINOR 9
+#define AINPUT_VERSION_MAJOR 2
+#define AINPUT_VERSION_MINOR 1
 #define AINPUT_VERSION_PATCH 0
 
 #define PROP_SENSITIVITY "AInput Sensitivity"
@@ -123,7 +123,6 @@ typedef enum
 } ADevType;
 
 typedef enum {
-    AINPUT_PENDING_KEY,
     AINPUT_PENDING_BUTTON,
     AINPUT_PENDING_SCROLL_V,
     AINPUT_PENDING_SCROLL_H,
@@ -472,22 +471,6 @@ static int ainput_queue_pending_event(InputInfoPtr pInfo,
     return 1;
 }
 
-static void ainput_flush_pending_keys(InputInfoPtr pInfo, CARD32 report_ms)
-{
-    AInputPriv *priv = pInfo->private;
-    for (unsigned int i = 0; i < priv->pending_event_count; i++) {
-        AInputPendingEvent pending = priv->pending_events[i];
-        unsigned int code = pending.code;
-        int is_down = pending.is_down;
-
-        if (BIT_IS_SET(priv->key_state, code) != (unsigned long)is_down) {
-            ainput_post_key(pInfo, (int)code + 8, is_down, 1, report_ms);
-            ainput_track_key(priv, code, is_down);
-        }
-    }
-    priv->pending_event_count = 0;
-}
-
 static void ainput_flush_pending_pointer(InputInfoPtr pInfo, CARD32 report_ms)
 {
     AInputPriv *priv = pInfo->private;
@@ -495,13 +478,27 @@ static void ainput_flush_pending_pointer(InputInfoPtr pInfo, CARD32 report_ms)
         AInputPendingEvent pending = priv->pending_events[i];
         if (pending.type == AINPUT_PENDING_BUTTON) {
             int button = ainput_mouse_button_for_code(pending.code);
-            int was_down = ainput_mouse_button_is_down(priv->key_state,
-                                                        button);
-            ainput_track_key(priv, pending.code, pending.is_down);
-            int is_down = ainput_mouse_button_is_down(priv->key_state,
-                                                      button);
-            if (was_down != is_down)
-                ainput_post_button(pInfo, button, !was_down, report_ms);
+
+            if (BIT_IS_SET(priv->key_state, pending.code) !=
+                (unsigned long)pending.is_down) {
+                if (button >= AINPUT_FIRST_AUX_BUTTON) {
+                    ainput_track_key(priv, pending.code, pending.is_down);
+                    ainput_post_button(pInfo, button, pending.is_down,
+                                       report_ms);
+                }
+                else if (pending.is_down) {
+                    int was_down = ainput_mouse_button_is_down(
+                        priv->key_state, button);
+                    ainput_track_key(priv, pending.code, 1);
+                    if (!was_down)
+                        ainput_post_button(pInfo, button, 1, report_ms);
+                }
+                else {
+                    ainput_track_key(priv, pending.code, 0);
+                    if (!ainput_mouse_button_is_down(priv->key_state, button))
+                        ainput_post_button(pInfo, button, 0, report_ms);
+                }
+            }
         }
         else if (pending.type == AINPUT_PENDING_SCROLL_V)
             ainput_post_scroll_steps(pInfo, pending.value, 0, report_ms);
@@ -1047,6 +1044,9 @@ static int ainput_uring_start(InputInfoPtr pInfo)
                 priv->sqpoll_requested ? "yes" : "no",
                 priv->sqpoll_idle, priv->sqpoll_cpu, priv->fd);
 
+#ifdef IORING_SETUP_NO_SQARRAY
+    params.flags |= IORING_SETUP_NO_SQARRAY;
+#endif
     if (priv->sqpoll_requested) {
         params.flags |= IORING_SETUP_SQPOLL;
         params.sq_thread_idle = (unsigned int)priv->sqpoll_idle;
@@ -1057,13 +1057,30 @@ static int ainput_uring_start(InputInfoPtr pInfo)
     }
     result = io_uring_queue_init_params(AINPUT_URING_DEPTH, &priv->ring,
                                         &params);
+#ifdef IORING_SETUP_NO_SQARRAY
+    if (result == -EINVAL && (params.flags & IORING_SETUP_NO_SQARRAY)) {
+        params.flags &= ~IORING_SETUP_NO_SQARRAY;
+        result = io_uring_queue_init_params(AINPUT_URING_DEPTH, &priv->ring,
+                                            &params);
+    }
+#endif
     if (result < 0 && priv->sqpoll_requested) {
         xf86Msg(X_WARNING,
                 "%s: SQPOLL unavailable (%s); continuing without it\n",
                 pInfo->name, strerror(-result));
         memset(&params, 0, sizeof(params));
+#ifdef IORING_SETUP_NO_SQARRAY
+        params.flags |= IORING_SETUP_NO_SQARRAY;
+#endif
         result = io_uring_queue_init_params(AINPUT_URING_DEPTH, &priv->ring,
                                             &params);
+#ifdef IORING_SETUP_NO_SQARRAY
+        if (result == -EINVAL && (params.flags & IORING_SETUP_NO_SQARRAY)) {
+            params.flags &= ~IORING_SETUP_NO_SQARRAY;
+            result = io_uring_queue_init_params(AINPUT_URING_DEPTH, &priv->ring,
+                                                &params);
+        }
+#endif
     }
     if (result < 0)
         goto failure;
@@ -1708,6 +1725,8 @@ static void ainput_read_keyboard(InputInfoPtr pInfo)
     AInputPriv *priv = pInfo->private;
     struct input_event *events = NULL;
     ssize_t len = 0;
+    CARD32 report_ms = 0;
+    int report_time_valid = 0;
 #ifdef AINPUT_READ_BUDGET_DEBUG
     unsigned int debug_reads = 0;
     size_t debug_events = 0;
@@ -1734,32 +1753,39 @@ static void ainput_read_keyboard(InputInfoPtr pInfo)
 
         for (; ev < end; ev++)
         {
-            if (ev->type == EV_SYN && ev->code == SYN_DROPPED)
+            if (ev->type == EV_SYN)
             {
-                ainput_begin_resync(priv);
-                continue;
-            }
-
-            if (priv->sync_dropped)
-                continue;
-
-            if (ev->type == EV_SYN && ev->code == SYN_REPORT)
-            {
-                if (priv->pending_event_count)
-                    ainput_flush_pending_keys(pInfo,
-                                               ainput_server_timestamp());
-                continue;
-            }
-
-            if (ev->type != EV_KEY || ev->value == 2)
-                continue;
-
-            int x11_keycode = ev->code + 8;
-            if (x11_keycode >= 8 && x11_keycode <= 255)
-            {
-                if (!ainput_queue_pending_event(pInfo, AINPUT_PENDING_KEY,
-                                                ev->code, ev->value != 0))
+                if (ev->code == SYN_DROPPED)
+                {
+                    report_time_valid = 0;
                     ainput_begin_resync(priv);
+                }
+                else if (ev->code == SYN_REPORT)
+                {
+                    report_time_valid = 0;
+                }
+                continue;
+            }
+
+            if (priv->sync_dropped || ev->type != EV_KEY || ev->value == 2)
+                continue;
+
+            unsigned int code = ev->code;
+            if (code <= 247)
+            {
+                int is_down = ev->value != 0;
+
+                if (BIT_IS_SET(priv->key_state, code) != (unsigned long)is_down)
+                {
+                    if (!report_time_valid)
+                    {
+                        report_ms = ainput_server_timestamp();
+                        report_time_valid = 1;
+                    }
+                    ainput_post_key(pInfo, (int)code + 8, is_down, 1,
+                                    report_ms);
+                    ainput_track_key(priv, code, is_down);
+                }
             }
         }
 
@@ -1959,6 +1985,9 @@ static void ainput_read_absolute_mouse(InputInfoPtr pInfo)
     DeviceIntPtr dev = pInfo->dev;
     ValuatorMask *motion_mask = priv->motion_mask;
     struct input_event *events = NULL;
+    double sens = priv->effective_sensitivity;
+    int64_t acc_x = priv->acc_x;
+    int64_t acc_y = priv->acc_y;
     ssize_t len = 0;
 #ifdef AINPUT_READ_BUDGET_DEBUG
     unsigned int debug_reads = 0;
@@ -1988,6 +2017,8 @@ static void ainput_read_absolute_mouse(InputInfoPtr pInfo)
         {
             if (ev->type == EV_SYN && ev->code == SYN_DROPPED)
             {
+                acc_x = 0;
+                acc_y = 0;
                 ainput_begin_resync(priv);
                 continue;
             }
@@ -2001,39 +2032,51 @@ static void ainput_read_absolute_mouse(InputInfoPtr pInfo)
                 switch (ev->code)
                 {
                     case REL_X:
-                        ainput_accumulate(&priv->acc_x, ev->value);
+                        ainput_accumulate(&acc_x, ev->value);
                         break;
                     case REL_Y:
-                        ainput_accumulate(&priv->acc_y, ev->value);
+                        ainput_accumulate(&acc_y, ev->value);
                         break;
                     case REL_WHEEL:
                         if (!priv->has_wheel_hi_res &&
                             !ainput_queue_pending_event(
-                                pInfo, AINPUT_PENDING_SCROLL_V, 0, ev->value))
+                                pInfo, AINPUT_PENDING_SCROLL_V, 0, ev->value)) {
+                            acc_x = 0;
+                            acc_y = 0;
                             ainput_begin_resync(priv);
+                        }
                         break;
 
                     case REL_HWHEEL:
                         if (!priv->has_hwheel_hi_res &&
                             !ainput_queue_pending_event(
-                                pInfo, AINPUT_PENDING_SCROLL_H, 0, ev->value))
+                                pInfo, AINPUT_PENDING_SCROLL_H, 0, ev->value)) {
+                            acc_x = 0;
+                            acc_y = 0;
                             ainput_begin_resync(priv);
+                        }
                         break;
 
                     case REL_WHEEL_HI_RES:
                         if (priv->has_wheel_hi_res &&
                             !ainput_queue_pending_event(
                                 pInfo, AINPUT_PENDING_SCROLL_V_HI_RES, 0,
-                                ev->value))
+                                ev->value)) {
+                            acc_x = 0;
+                            acc_y = 0;
                             ainput_begin_resync(priv);
+                        }
                         break;
 
                     case REL_HWHEEL_HI_RES:
                         if (priv->has_hwheel_hi_res &&
                             !ainput_queue_pending_event(
                                 pInfo, AINPUT_PENDING_SCROLL_H_HI_RES, 0,
-                                ev->value))
+                                ev->value)) {
+                            acc_x = 0;
+                            acc_y = 0;
                             ainput_begin_resync(priv);
+                        }
                         break;
                 }
                 break;
@@ -2063,8 +2106,11 @@ static void ainput_read_absolute_mouse(InputInfoPtr pInfo)
                 {
                     if (!ainput_queue_pending_event(
                             pInfo, AINPUT_PENDING_BUTTON, ev->code,
-                            ev->value != 0))
+                            ev->value != 0)) {
+                        acc_x = 0;
+                        acc_y = 0;
                         ainput_begin_resync(priv);
+                    }
                 }
                 break;
             }
@@ -2073,24 +2119,23 @@ static void ainput_read_absolute_mouse(InputInfoPtr pInfo)
                 if (ev->code != SYN_REPORT)
                     break;
 
-                double sens = priv->effective_sensitivity;
                 CARD32 report_ms = 0;
                 int report_time_valid = 0;
 
-                if (priv->acc_x != 0 || priv->acc_y != 0)
+                if (acc_x != 0 || acc_y != 0)
                 {
                     report_ms = ainput_server_timestamp();
                     report_time_valid = 1;
-                    double dx = (double)priv->acc_x * sens;
-                    double dy = (double)priv->acc_y * sens;
+                    double dx = (double)acc_x * sens;
+                    double dy = (double)acc_y * sens;
 
                     ainput_post_relative_motion(dev, motion_mask, dx, dy,
-                                                (double)priv->acc_x,
-                                                (double)priv->acc_y,
+                                                (double)acc_x,
+                                                (double)acc_y,
                                                 report_ms);
 
-                    priv->acc_x = 0;
-                    priv->acc_y = 0;
+                    acc_x = 0;
+                    acc_y = 0;
                 }
 
                 if (priv->has_abs_event)
@@ -2136,6 +2181,8 @@ static void ainput_read_absolute_mouse(InputInfoPtr pInfo)
             break;
     }
 
+    priv->acc_x = acc_x;
+    priv->acc_y = acc_y;
     if (priv->sync_dropped) {
         ainput_defer_resync(pInfo);
         return;
